@@ -534,6 +534,12 @@ func setupConfig(params *SetupParams) (global string, err error) {
 	tryUnloadGeoData()
 	debug.FreeOSMemory()
 	schedulePermissionSync()
+	// 配置生效后预热 tailscale 出站：否则要等到第一次有流量打到
+	// 100.64.0.0/10 才会启动 tsnet，用户会感觉「开了代理要等一会儿才通」。
+	warmupTailscaleOutbounds()
+	// 关掉 UI 开关后，旧实例不在新配置里了，必须主动关闭，
+	// 否则 tsnet 会一直在后台跑（开关形同虚设）。
+	pruneTailscaleOutbounds()
 	log.Infoln(
 		"[APP] setup config: prepare %s (reused: %t), apply %s",
 		applyStart.Sub(prepareStart).Round(time.Millisecond),

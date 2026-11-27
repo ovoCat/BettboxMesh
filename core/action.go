@@ -476,6 +476,15 @@ func handleAction(action *Action, result ActionResult) {
 		data := action.Data.(string)
 		handleSetState(data)
 		result.success(true)
+	case getTailscaleStatusMethod:
+		result.success(handleGetTailscaleStatus(action.Data))
+		return
+	case startTailscaleMethod:
+		result.success(handleStartTailscale(action.Data))
+		return
+	case logoutTailscaleMethod:
+		result.success(handleLogoutTailscale(action.Data))
+		return
 	case flushFakeIPMethod:
 		result.success(handleFlushFakeIP())
 		return
