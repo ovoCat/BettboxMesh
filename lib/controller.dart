@@ -62,21 +62,13 @@ class AppController {
   Timer? _updateGroupsRetryTimer;
   int _coreGeneration = 0;
   int _setupGeneration = 0;
-  String? _loadedProfileId;
 
-  /// Tailscale 配置的版本号。
-  ///
-  /// `_checkIfNeedReapply` 原本只看 profile 文件时间，完全感知不到 Tailscale
-  /// 配置变化，导致「VPN 未启动时改了 Tailscale 开关/Key，之后点启动」走的
-  /// 是快路径（不重下发 setupConfig），出站根本没注入，表现为必须重启 App
-  /// 才生效。这里记一个应用内版本号，配置一变就 +1，启动时据此强制重建。
+  /// Tailscale 配置版本号：每次改动自增，用来判断是否需要重建内核。
+  /// 只比对 profile 文件时间的话，感知不到 Tailscale 配置变化，
+  /// 会导致「VPN 没启动时改配置、之后点启动」走快路径跳过 setupConfig。
   int _tailscaleConfigRevision = 0;
   int _appliedTailscaleRevision = -1;
-
-  /// Tailscale 配置变更后调用，让下一次启动/重建一定重新下发 setupConfig。
-  void markTailscaleConfigChanged() {
-    _tailscaleConfigRevision++;
-  }
+  String? _loadedProfileId;
   final Set<String> _updatingProfileIds = {};
   final Lock _bundleLock = Lock();
   final Set<String> _pendingBundleIds = {};
@@ -93,12 +85,19 @@ class AppController {
   AppController(this.context, WidgetRef ref) : _ref = ref;
 
   DateTime _lastModeChangeTime = DateTime.fromMillisecondsSinceEpoch(0);
+  Mode? _appliedMode;
+
+  bool get _closeConnectionsOnSwitch => system.isAndroid
+      ? _ref.read(vpnSettingProvider).quickResponse
+      : _ref.read(appSettingProvider).closeConnections;
 
   void scheduleIdleGc({Duration delay = const Duration(seconds: 2)}) {
     _idleGcTimer?.cancel();
     _idleGcTimer = Timer(delay, () {
       _idleGcTimer = null;
-      unawaited(clashCore.requestGc(forceFreeOSMemory: true));
+      unawaited(
+        clashCore.requestGc(forceFreeOSMemory: true, purge: system.isAndroid),
+      );
     });
   }
 
@@ -368,9 +367,7 @@ class AppController {
           _ref.read(groupsProvider.notifier).value = groups;
         }
 
-        await Future.delayed(const Duration(seconds: 2));
-        if (version != _backgroundLoadVersion) return;
-        await clashCore.requestGc(forceFreeOSMemory: true);
+        scheduleIdleGc();
       } catch (e) {
         commonPrint.warn('Background load failed: $e');
       }
@@ -378,7 +375,6 @@ class AppController {
   }
 
   Future<bool> _checkIfNeedReapply() async {
-    // Tailscale 配置变过就必须重新下发（出站/规则/DNS 只在 setupConfig 里生效）
     if (_tailscaleConfigRevision != _appliedTailscaleRevision) {
       return true;
     }
@@ -391,6 +387,11 @@ class AppController {
       return false;
     }
     return true;
+  }
+
+  /// Tailscale 配置变更后调用，让下一次启动/重建一定重新下发 setupConfig。
+  void markTailscaleConfigChanged() {
+    _tailscaleConfigRevision++;
   }
 
   Future<bool> _needsSetupConfig() async {
@@ -443,6 +444,7 @@ class AppController {
       }
     }
     if (message.isNotEmpty) throw message;
+    _appliedMode = realPatchConfig.mode;
     _applyGlobalSelection(result.global);
     _loadedProfileId = currentProfile.id;
     if (system.isDesktop) {
@@ -453,7 +455,6 @@ class AppController {
       currentProfileProvider.select((state) => state?.profileLastModified),
     );
     _setupGeneration = _coreGeneration;
-    // 本次 setupConfig 已把当前 Tailscale 配置下发给内核，记下版本号
     _appliedTailscaleRevision = _tailscaleConfigRevision;
     return true;
   }
@@ -831,6 +832,7 @@ class AppController {
             bundle: latestBundle.copyWith(
               report: generated.bundle?.report ?? latestBundle.report,
               failures: generated.bundle?.failures ?? const {},
+              scriptKey: generated.bundle?.scriptKey,
             ),
           ),
         );
@@ -857,14 +859,13 @@ class AppController {
   }) async {
     final profile = _ref.read(profilesProvider).getProfile(id);
     if (profile == null || profile.bundle == null) return;
-    if ((scriptId == null) != profile.isManaged) {
+    if (scriptId != profile.scriptId) {
       await generateBundle(
         id,
         update: (profile) => profile.copyWith(scriptId: scriptId),
       );
       return;
     }
-    setProfile(profile.copyWith(scriptId: scriptId));
     if (regenerate) await generateBundle(id);
   }
 
@@ -902,6 +903,21 @@ class AppController {
       if (scripts.findScript(profile.scriptId) != null) continue;
       unawaited(safeRun(() => updateBundleScript(profile.id, null)));
     }
+    syncScriptBundles();
+  }
+
+  String _bundleScriptKey(Script script) =>
+      '${script.id}:${script.digest}:${json.encode(script.customOptions ?? const <String, bool>{})}';
+
+  void syncScriptBundles() {
+    final scripts = _ref.read(scriptStateProvider);
+    scheduleBundles([
+      for (final profile in _ref.read(profilesProvider))
+        if (profile.bundle case final bundle? when !profile.isManaged)
+          if (scripts.findScript(profile.scriptId) case final script?
+              when bundle.scriptKey != _bundleScriptKey(script))
+            profile.id,
+    ]);
   }
 
   void updateManagedSetting(ManagedProps Function(ManagedProps state) builder) {
@@ -1137,7 +1153,7 @@ class AppController {
             _ref.read(managedSettingProvider),
             nodeNames: _ref.read(nodesProvider).regionNodeNames,
           )
-        : null;
+        : _ref.read(scriptStateProvider).findScript(profile.scriptId);
     final inputs = <({String prefix, String path})>[];
     final failures = <String, String>{};
     final files = <File>[];
@@ -1151,7 +1167,8 @@ class AppController {
               : await globalState.writeScriptedConfig(
                   target,
                   script,
-                  managed: true,
+                  managed: profile.isManaged,
+                  expandProviders: true,
                   refresh: refresh,
                 );
           files.add(File(path));
@@ -1182,7 +1199,13 @@ class AppController {
           profile,
           _ref.read(profilesProvider),
         ),
-        bundle: profile.bundle?.copyWith(report: report, failures: failures),
+        bundle: profile.bundle?.copyWith(
+          report: report,
+          failures: failures,
+          scriptKey: script == null || profile.isManaged
+              ? null
+              : _bundleScriptKey(script),
+        ),
       );
     } finally {
       for (final file in files) {
@@ -1307,6 +1330,14 @@ class AppController {
       updateParams.copyWith.tun(enable: realTunEnable),
     );
     if (message.isNotEmpty) throw message;
+    final previousMode = _appliedMode;
+    _appliedMode = updateParams.mode;
+    if (previousMode != null &&
+        previousMode != updateParams.mode &&
+        globalState.isStart &&
+        _closeConnectionsOnSwitch) {
+      await clashCore.closeConnections();
+    }
 
     if (system.isDesktop) {
       final prefs = await preferences.sharedPreferencesCompleter.future;
@@ -1354,12 +1385,6 @@ class AppController {
 
   Future<void> _applyProfile() async {
     _invalidateCoreReads();
-    unawaited(
-      clashCore.requestGc().then<void>(
-        (_) {},
-        onError: (Object e) => commonPrint.debug('requestGc ignored: $e'),
-      ),
-    );
     final configured = await _setupCoreConfig();
     if (!configured) return;
     _ref.read(delayDataSourceProvider.notifier).clear();
@@ -1691,10 +1716,7 @@ class AppController {
     await clashCore.changeProxy(
       ChangeProxyParams(groupName: groupName, proxyName: proxyName),
     );
-    final closeConnections = system.isAndroid
-        ? _ref.read(vpnSettingProvider).quickResponse
-        : _ref.read(appSettingProvider).closeConnections;
-    if (closeConnections) {
+    if (_closeConnectionsOnSwitch) {
       await clashCore.closeGroupConnections(groupName);
     }
     addCheckIp();
@@ -2228,6 +2250,7 @@ class AppController {
 
     await updateGroups();
     unawaited(checkManagedScriptVersionUpgrade());
+    syncScriptBundles();
 
     unawaited(
       autoLaunch?.updateStatus(_ref.read(appSettingProvider).autoLaunch),

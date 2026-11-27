@@ -281,10 +281,7 @@ func updateConfig(params *UpdateParams) {
 	updateListeners()
 }
 
-var (
-	mmdbUnloaded bool
-	asnUnloaded  bool
-)
+var geoDataLock sync.Mutex
 
 func checkActiveGeoUsage() (hasMMDB, hasSite, hasASN bool) {
 	for _, r := range tunnel.Rules() {
@@ -351,29 +348,19 @@ func checkActiveGeoUsage() (hasMMDB, hasSite, hasASN bool) {
 }
 
 func tryUnloadGeoData() {
+	geoDataLock.Lock()
+	defer geoDataLock.Unlock()
 	hasMMDB, _, hasASN := checkActiveGeoUsage()
 
-	if hasMMDB {
-		mmdbUnloaded = false
-	} else if !mmdbUnloaded && geodata.GeoIpEnable() {
+	if !hasMMDB && geodata.GeoIpEnable() {
 		if _, err := os.Stat(constant.Path.MMDB()); err == nil {
-			if reader := mmdb.IPInstance().Reader; reader != nil {
-				_ = reader.Close()
-			}
-			mmdb.ReloadIP()
-			mmdbUnloaded = true
+			_ = mmdb.ReplaceIP(nil)
 		}
 	}
 
-	if hasASN {
-		asnUnloaded = false
-	} else if !asnUnloaded && geodata.ASNEnable() {
+	if !hasASN && geodata.ASNEnable() {
 		if _, err := os.Stat(constant.Path.ASN()); err == nil {
-			if reader := mmdb.ASNInstance().Reader; reader != nil {
-				_ = reader.Close()
-			}
-			mmdb.ReloadASN()
-			asnUnloaded = true
+			_ = mmdb.ReplaceASN(nil)
 		}
 	}
 }
@@ -527,7 +514,9 @@ func setupConfig(params *SetupParams) (global string, err error) {
 	applyStart := time.Now()
 	oldProxies, oldProviders := tunnel.Proxies(), tunnel.Providers()
 	currentConfig = prepared.cfg
+	geoDataLock.Lock()
 	currentRawConfig = residentRawConfig(prepared.rawCfg)
+	geoDataLock.Unlock()
 	currentTunInet6 = prepared.tunInet6
 	hub.ApplyConfig(currentConfig)
 	closeIdleOutbounds(oldProxies, oldProviders)
@@ -545,12 +534,6 @@ func setupConfig(params *SetupParams) (global string, err error) {
 	tryUnloadGeoData()
 	debug.FreeOSMemory()
 	schedulePermissionSync()
-	// 配置生效后预热 tailscale 出站：否则要等到第一次有流量打到
-	// 100.64.0.0/10 才会启动 tsnet，用户会感觉「开了代理要等一会儿才通」。
-	warmupTailscaleOutbounds()
-	// 关掉 UI 开关后，旧实例不在新配置里了，必须主动关闭，
-	// 否则 tsnet 会一直在后台跑（开关形同虚设）。
-	pruneTailscaleOutbounds()
 	log.Infoln(
 		"[APP] setup config: prepare %s (reused: %t), apply %s",
 		applyStart.Sub(prepareStart).Round(time.Millisecond),

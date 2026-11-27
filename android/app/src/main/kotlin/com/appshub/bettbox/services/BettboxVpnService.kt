@@ -65,10 +65,12 @@ class BettboxVpnService : VpnService(), BaseServiceInterface {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         GlobalState.getCurrentVPNPlugin()?.notifyScreenStateChanged(false)
+                        VpnPlugin.updateSpeedTicker(false)
                         return
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         GlobalState.getCurrentVPNPlugin()?.notifyScreenStateChanged(true)
+                        VpnPlugin.updateSpeedTicker(true)
                     }
                 }
                 lastNotificationText = null
@@ -153,7 +155,7 @@ class BettboxVpnService : VpnService(), BaseServiceInterface {
             }
         }
 
-        setSession(getString(R.string.bett_box))
+        setSession("Bettbox")
         setBlocking(false)
         if (Build.VERSION.SDK_INT >= 29) setMetered(false)
         if (options.allowBypass) allowBypass()
