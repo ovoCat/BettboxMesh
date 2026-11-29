@@ -461,6 +461,88 @@ vendored mihomo 补丁（中等风险）
 
 ---
 
+### Tailscale 的接线点散在多个文件，升级时必须整链路检查
+
+**1.20.2 升级踩过**：只验证了 `PatchParams.Mesh → patchMesh → 规则注入`
+这条参数链路，Tailscale 却完全不可用（状态卡片停在「未配置」，OAuth 跳不出
+浏览器，auth key 没反应）。另外三处接线被上游覆盖，且**都不会导致编译失败**。
+
+完整链路，缺一环都表现为「未配置」：
+
+```
+core/constant.go         action 常量
+        ↓
+core/action.go           action 分发 case        ← 整文件接受上游就没了
+        ↓
+core/tailscale_status.go handler
+        ↓
+core/common.go           setupConfig 末尾的 warmup / prune   ← 容易漏
+        ↓
+lib/clash/interface.dart Dart 接口（抽象声明 + 具体实现，两处）
+        ↓
+lib/clash/core.dart      Dart 封装
+```
+
+自查：
+
+```bash
+Select-String -Path core/action.go   -Pattern "case .*TailscaleMethod"
+Select-String -Path core/common.go   -Pattern "warmupTailscaleOutbounds|pruneTailscaleOutbounds"
+Select-String -Path lib/clash/interface.dart -Pattern "getTailscaleStatus"
+Select-String -Path pubspec.yaml     -Pattern "avatars/bmc"
+```
+
+**`lib/clash/*.dart` 的坑**：Tailscale 代码分两处（mixin 抽象声明 + 实现类
+具体方法）。从旧版本整文件复制会把上游的新签名一起带回去 —— 1.20.2 就这样
+丢了 `forceGc` 的 `idleOnly` 参数，编译直接失败。正确做法是以上游文件为
+基础，只插入 Tailscale 那几个方法。
+
+**`pubspec.yaml` 的 asset 目录**：Flutter assets 不递归，`assets/images/avatars/bmc/`
+必须单独列一行，否则关于页头像显示成破损图。
+
+---
+
+### `runtime.SetFinalizer` 与 Tailscale 全局注册表冲突
+
+**1.20.2 引入**（上游 `adapter/outbound/base.go`）：包装适配器时挂
+`runtime.SetFinalizer(proxy, Close)`，让 GC 回收包装对象时关闭底层资源。
+
+对 Tailscale 这类**有独立全局注册表**（`tailscaleInstances`）的适配器不成立，
+会造成偶发的「VPN 正常但 Tailscale 显示未配置」：
+
+```
+validateConfig → prepareSetup → ParseRawConfig
+    创建实例 A，注册进 tailscaleInstances
+    A 只被 lastPreparedSetup 持有，10 秒后过期
+        ↓
+GC 回收包装对象 → finalizer → A.Close()
+        ↓
+A 从注册表摘除 → UI 查状态得到 "absent"
+```
+
+GC 时机不确定 → 偶发；**内存紧张、系统冻结后台进程时更容易触发**（安卓休眠
+策略会加剧）。这解释了「为什么说不清复现步骤」。
+
+修复：`NewAutoCloseProxyAdapter()` 里 `IdleCloser` 类型不挂 finalizer。
+
+```go
+if _, isIdleCloser := adapter.(IdleCloser); !isIdleCloser {
+    runtime.SetFinalizer(proxy, (*autoCloseProxyAdapter).Close)
+}
+```
+
+配套：`registerTailscaleInstance()` 里同名旧实例被顶掉时主动 Close，
+否则它从注册表消失后 `pruneTailscaleOutbounds` 再也看不见它。
+
+升级时检查：
+
+```bash
+Select-String -Path core/Clash.Meta/adapter/outbound/base.go -Pattern "isIdleCloser"
+Select-String -Path core/Clash.Meta/adapter/outbound/tailscale.go -Pattern "replaced by a newer instance"
+```
+
+---
+
 ### 升级后必查：repository 与 assetName 会静默回退
 
 1.20.1 升级时这两处被上游覆盖，**不产生编译错误**，只在功能层面失效：

@@ -718,8 +718,23 @@ var (
 
 func registerTailscaleInstance(t *Tailscale) {
 	tailscaleInstancesMu.Lock()
+	previous, existed := tailscaleInstances[t.Name()]
 	tailscaleInstances[t.Name()] = t
 	tailscaleInstancesMu.Unlock()
+
+	// 同名旧实例被顶掉时，它已经从注册表里消失，pruneTailscaleOutbounds
+	// 再也看不见它 —— 如果它之前被 warmup 启动过，就会变成谁也关不掉的
+	// 僵尸节点（持着 tsnet server 和 netmap 长连接）。
+	//
+	// 典型来源：validateConfig 的 prepareSetup 先建一套，超过 10 秒复用窗口
+	// 后 setupConfig 又建一套，前者被覆盖。正常情况前者还没 Start 过，关掉是
+	// 空操作；但配置连续变更时它可能已经被预热启动。
+	if existed && previous != t {
+		log.Infoln("[Tailscale](%s) replaced by a newer instance, closing the old one", t.Name())
+		if err := previous.Close(); err != nil {
+			log.Warnln("[Tailscale](%s) close replaced instance: %v", t.Name(), err)
+		}
+	}
 }
 
 func unregisterTailscaleInstance(t *Tailscale) {

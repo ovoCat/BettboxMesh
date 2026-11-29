@@ -412,6 +412,23 @@ func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
 		ProxyAdapter: adapter,
 	}
 	// auto close ProxyAdapter
-	runtime.SetFinalizer(proxy, (*autoCloseProxyAdapter).Close)
+	//
+	// 例外：IdleCloser（目前只有 Tailscale）不挂 finalizer。
+	//
+	// 这类适配器有独立的全局注册表（outbound.tailscaleInstances），它们
+	// 的生命周期由注册表决定，不由这个包装对象决定。挂上 finalizer 之后
+	// 会出现：validateConfig 阶段 prepareSetup 创建的实例只被包装对象短暂
+	// 持有，10 秒后 preparedSetup 过期 → 包装对象被 GC → finalizer 调
+	// Close() → 连带把仍在使用中的实例从注册表摘掉，UI 查状态就变成
+	// "absent"（显示「未配置」），而 VPN 其实正常运行。
+	//
+	// GC 时机不确定，所以这个 bug 是偶发的，内存紧张 / 系统冻结后台进程时
+	// 更容易出现（比如安卓的休眠策略）。
+	//
+	// IdleCloser 的清理交给 CloseIdle()，真正的关闭由 core 侧的
+	// pruneTailscaleOutbounds 在配置重建后按 tunnel.Proxies() 判断。
+	if _, isIdleCloser := adapter.(IdleCloser); !isIdleCloser {
+		runtime.SetFinalizer(proxy, (*autoCloseProxyAdapter).Close)
+	}
 	return proxy
 }

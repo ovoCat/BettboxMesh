@@ -191,6 +191,102 @@ jar tf <apk> > /dev/null  # 先确认 APK 存在
 
 ---
 
+### 2.7 Tailscale 的接线点散在六个文件，必须整链路检查
+
+**1.20.2 升级时踩过**：合并时验证了 `PatchParams.Mesh → patchMesh → 规则注入`
+这条参数链路是通的，但 Tailscale 依然完全不可用 —— 状态卡片停在「未配置」，
+OAuth 跳不出浏览器，auth key 加了没反应。原因是另外三处接线被上游文件覆盖，
+而**任何一处缺失都不会导致编译失败**。
+
+完整链路（缺任何一环都表现为「未配置」）：
+
+```
+core/constant.go    action 常量定义
+        ↓
+core/action.go      action 分发 case  ← 容易漏：整文件接受上游就没了
+        ↓
+core/tailscale_status.go  handler
+        ↓
+core/common.go      setupConfig 末尾的 warmup / prune  ← 容易漏
+        ↓
+lib/clash/interface.dart  Dart 接口（抽象声明 + 具体实现，两处都要）
+        ↓
+lib/clash/core.dart        Dart 封装
+```
+
+**升级后逐项检查**：
+
+```bash
+# 1. Go 侧四个接线点
+Select-String -Path core/constant.go       -Pattern "TailscaleMethod"
+Select-String -Path core/action.go         -Pattern "case .*TailscaleMethod"
+Select-String -Path core/common.go         -Pattern "warmupTailscaleOutbounds|pruneTailscaleOutbounds"
+Select-String -Path core/patch.go          -Pattern "Mesh \*PatchMesh|patchMesh\("
+
+# 2. Dart 侧
+Select-String -Path lib/clash/interface.dart -Pattern "getTailscaleStatus"
+Select-String -Path lib/clash/core.dart      -Pattern "getTailscaleStatus"
+Select-String -Path lib/state.dart           -Pattern "'mesh'"
+
+# 3. 最可靠：查编出来的 core
+# 解开 APK 里的 libmeta.so，应含这些符号：
+#   patchMesh / handleGetTailscaleStatus
+#   warmupTailscaleOutbounds / pruneTailscaleOutbounds
+```
+
+**特别注意 `lib/clash/*.dart`**：这两个文件里 Tailscale 的代码分两处 ——
+`AndroidClashInterface` mixin 里的抽象声明，和某个实现类里的具体方法。
+从旧版本整文件复制会把上游的新签名一起带回去（1.20.2 就因此把 `forceGc`
+的 `idleOnly` 参数弄丢了，编译直接失败）。正确做法是**以上游文件为基础，
+只往里插 Tailscale 那几个方法**。
+
+**另外 `pubspec.yaml` 的 asset 目录声明也要查**：Flutter 的 assets 不递归，
+`assets/images/avatars/bmc/` 这类子目录必须单独列一行，否则图片不会打包
+（表现为关于页头像显示成破损图）。
+
+---
+
+### 2.8 `runtime.SetFinalizer` 与 Tailscale 全局注册表冲突
+
+**1.20.2 引入**（上游 `core/Clash.Meta/adapter/outbound/base.go`）：包装适配器时
+挂了 `runtime.SetFinalizer(proxy, Close)`，让 GC 回收包装对象时顺便关闭底层资源。
+
+对 Tailscale 这类**有独立全局注册表**（`outbound.tailscaleInstances`）的适配器，
+这个假设不成立，会造成偶发的「VPN 正常但 Tailscale 显示未配置」：
+
+```
+validateConfig → prepareSetup → ParseRawConfig
+     创建实例 A，注册进 tailscaleInstances
+     但 A 只被 lastPreparedSetup 短暂持有（10 秒后过期）
+        ↓
+10 秒后牌局 GC 回收包装对象 → finalizer → A.Close()
+        ↓
+A 从 tailscaleInstances 摘除 → UI 查状态得到 "absent"
+```
+
+GC 时机不确定，所以复现是偶发的；**内存紧张、系统冻结后台进程时更容易触发**
+（安卓的休眠/省电策略会加剧）。
+
+修复在 `NewAutoCloseProxyAdapter()`：`IdleCloser` 类型不挂 finalizer。
+
+```go
+if _, isIdleCloser := adapter.(IdleCloser); !isIdleCloser {
+    runtime.SetFinalizer(proxy, (*autoCloseProxyAdapter).Close)
+}
+```
+
+配套在 `registerTailscaleInstance()` 里，同名旧实例被顶掉时主动 Close，
+避免它从注册表消失后无人能关（`pruneTailscaleOutbounds` 只遍历注册表）。
+
+**升级时要检查这两处是否被上游覆盖**：
+
+```bash
+Select-String -Path core/Clash.Meta/adapter/outbound/base.go -Pattern "isIdleCloser"
+Select-String -Path core/Clash.Meta/adapter/outbound/tailscale.go -Pattern "replaced by a newer instance"
+```
+
+---
+
 ## 3. 可选的调试增强（`--dart-define`）
 
 相对于上游，本项目把「日志相关」的侵入性改动做成了编译开关，**默认关闭**，
