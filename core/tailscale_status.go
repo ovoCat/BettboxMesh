@@ -53,6 +53,10 @@ func handleGetTailscaleStatus(data interface{}) string {
 	instances := outbound.TailscaleInstances()
 	nodes := make([]*outbound.TailscaleStatus, 0, len(instances))
 	if len(instances) == 0 {
+		// UI 会显示「未配置」。留一条日志：这个状态通常意味着出站没注入，
+		// 排查时把请求名和 tunnel 大小一起记下来能省很多事。
+		log.Warnln("[Tailscale] status: no instance registered, requested=%q, tunnelSize=%d",
+			name, len(tunnel.Proxies()))
 		nodes = append(nodes, &outbound.TailscaleStatus{
 			Name:  defaultTailscaleName,
 			State: "absent",
@@ -66,6 +70,8 @@ func handleGetTailscaleStatus(data interface{}) string {
 	defer cancel()
 	for _, ts := range instances {
 		if name != "" && ts.Name() != name {
+			// 名字对不上同样会让 nodes 变空，UI 显示「未配置」。
+			log.Warnln("[Tailscale] status: name mismatch, requested=%q instance=%q", name, ts.Name())
 			continue
 		}
 		status, err := ts.Status(ctx)
@@ -106,12 +112,17 @@ func warmupTailscaleOutbounds() {
 	proxies := tunnel.Proxies()
 	for _, ts := range instances {
 		if _, ok := proxies[ts.Name()]; !ok {
+			// 出站被改名时（patchSingleTailscale 在名字冲突时追加后缀），
+			// 注册表里的实例名和 tunnel 里的 proxy 名会对不上，这里跳过是
+			// 有意为之：宁可漏预热，也不能把不在当前配置里的实例拉起来。
+			log.Debugln("[Tailscale](%s) warmup: instance not in tunnel.Proxies, skip", ts.Name())
 			continue
 		}
 		log.Infoln("[Tailscale](%s) warmup: starting in background", ts.Name())
 		ts.StartAsync()
 	}
 }
+
 
 // pruneTailscaleOutbounds 关闭所有「已经不在当前配置里」的 tailscale 实例。
 //

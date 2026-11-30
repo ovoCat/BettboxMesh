@@ -285,6 +285,109 @@ Select-String -Path core/Clash.Meta/adapter/outbound/base.go -Pattern "isIdleClo
 Select-String -Path core/Clash.Meta/adapter/outbound/tailscale.go -Pattern "replaced by a newer instance"
 ```
 
+> 注：这一问题在 1.20.2 升级时怀疑过，但**始终没能复现**，最终定位到的真正
+> 原因是下面 2.9 的 `ensureLoaded` 丢失。上面对 `IdleCloser` 的处理仍然保留，
+> 因为它确实消除了一个理论上的生命周期冲突，只是不是这次故障的主因。
+> 遇到「未配置」时先查 2.9。
+
+---
+
+### 2.9 `ensureLoaded()` 被删掉，导致「未配置」（1.20.3 → 1.20.4）
+
+**这是目前为止最隐蔽的一次**，症状是「从控制中心 / 通知栏启动 VPN 后，
+Tailscale 显示未配置，但手动进 App 操作一次就正常」。
+
+#### 根因
+
+`TailscaleConfigManager` 是懒加载单例：`_config` 和 `_profiles` 都要靠
+`load()` 从磁盘读进内存，未加载时 `_profiles` 是**空列表**。
+
+而 `buildPatchParams()` 会据此决定下发什么：
+
+```dart
+'tailscale': (loaded && activeProfile == null && !hasAuthKey) || !enable
+    ? []          // ← activeProfile 为 null（因为 _profiles 空）→ 下发空数组
+    : [toPatchJson()],
+```
+
+空数组意味着 core 侧 `patchMesh()` 什么也不注入，`tunnel.Proxies()` 里没有
+tailscale，UI 查状态自然得到 `absent`。
+
+#### 为什么是「偶发」
+
+App 的启动路径不止「点图标」一种：
+
+| 路径 | 是否执行 `init()` | `ensureLoaded` 是否发生 |
+|---|---|---|
+| 点桌面图标 | ✅ | ✅ |
+| **控制中心 / 通知栏拉起 VPN** | 可能不执行 | ❌ |
+| 快捷开关、开机自启 | 可能不执行 | ❌ |
+| 进程被回收后 core 在服务里重建配置 | ❌ | ❌ |
+
+只有 UI 真正构建过，Mesh 页面的 `initState` 才会调 `ensureLoaded()`。
+
+#### 真正的教训：升级时「以上游为基础重建」会静默丢行
+
+1.20.2 升级时，`lib/state.dart` 是拿上游版本为基础、再人工把 `'mesh'` 那段
+插回去的 —— 结果漏掉了**三处** `ensureLoaded()` 调用，其中一处藏在 `init()`
+的并行 Future 元组里，非常容易看漏：
+
+```dart
+final (_, _, _, _, loadedConfig) = await (
+  PackageInfo.fromPlatform().then(...),
+  system.isAndroid ? app.isAndroidTV()... : Future.value(),
+  ManagedScript.loadBundledVersion(),
+  TailscaleConfigManager.instance.ensureLoaded(),   // ← 被漏掉的就是这行
+  preferences.getConfig(deferBackup: deferBackup),
+).wait;
+```
+
+编译不报错、功能大面积正常，只有「不走 UI 的启动路径」会坏 —— 所以测试时
+只要每次都从桌面图标进 App，就永远发现不了。
+
+#### 现在的三道保险
+
+| 位置 | 覆盖场景 |
+|---|---|
+| `init()` | App 任何方式启动 |
+| `buildSetupParams()` | 进程回收后 core 在服务里重建配置 |
+| `buildPatchParams()` | 最后兜底，任何下发路径都经过 |
+
+**升级后必须逐条确认这三处还在**：
+
+```bash
+Select-String -Path lib/state.dart -Pattern "await.*ensureLoaded\(\)"
+# 期望 2 处（buildSetupParams / buildPatchParams）
+Select-String -Path lib/state.dart -Pattern "TailscaleConfigManager.instance.ensureLoaded\(\)"
+# 期望 init() 里还有 1 处（在 .wait 的元组中，没有 await 前缀）
+
+# 最可靠：和目标版本对齐
+git diff <上次发布的 tag> -- lib/state.dart
+```
+
+#### 排查方法：靠日志区分两种情况
+
+诊断时临时在 core 加了三处日志，事后保留为常规日志。判断「未配置」属于哪种：
+
+```bash
+# 出站是否真的注入了
+#   → tunnelSize 很大但没有 tailscale，说明 patchMesh 没注入
+"no instance registered, requested=..., tunnelSize=..."
+
+# 实例存在但名字对不上
+"status: name mismatch, requested=... instance=..."
+```
+
+**实测证据**（1.20.3 故障现场）：
+
+```
+[diag] status: registry EMPTY, requestedName="Tailscale",
+       tailscaleProxiesInTunnel=[], tunnelSize=79
+```
+
+`tunnelSize=79` 说明内核有 79 个 proxy 在跑，但 `tailscaleProxiesInTunnel`
+是空 —— 出站从未注入，直接指向下发侧的问题，而不是 core 的实例管理。
+
 ---
 
 ## 3. 可选的调试增强（`--dart-define`）
@@ -399,7 +502,7 @@ flutter build apk --release --target-platform android-arm64 --split-per-abi \
 
 ---
 
-## 7. 七个必须知道的陷阱
+## 7. 八个必须知道的陷阱
 
 这些都已踩过，写下来避免以后（含上游合并时）重犯。
 
@@ -513,6 +616,38 @@ VPN 正常启动但没有注入 Tailscale 出站，Tailscale 页显示「未配�
 **推广到其他功能**：任何「配置持久化 + 分多条启动路径」的功能，都要确认
 **每条路径都加载了配置**，而不是只在 UI 页面里加载。
 
+#### 1.20.4 又踩了一次（同一个 bug，换了触发点）
+
+1.20.2 合并时，`lib/state.dart` 是拿上游文件为基础重建的 —— 上面那两处
+`ensureLoaded()` **全部丢失**，编译不报错，症状和 1.20.1 时一模一样。
+
+更麻烦的是 1.20.3 的 Mesh 重构（`c6ece39`）在 `state.dart` 里新增了第二个
+失效点：
+
+```dart
+'tailscale': (loaded && activeProfile == null && !hasAuthKey) || !enable
+    ? [] : [toPatchJson()]
+```
+
+`activeProfile` 依赖 `_profiles`，而它同样只有 `load()` 后才填充。于是
+「未加载」有**两条**通往空数组的路径，比 1.20.1 时更容易命中。
+
+所以只恢复那两处不够，`buildPatchParams()` 里也加了第三道：
+**任何下发路径都先 `ensureLoaded()`**。
+
+**这类改动最容易在升级中丢**，因为：
+
+1. 只有一两行，藏在别的语句里（`init()` 那处还在 `.wait` 的 Future 元组中）
+2. 丢了不报错、大部分功能正常
+3. 只有「不走 UI 的启动路径」会坏，而测试时通常都是从图标点进去的
+
+**升级后请显式核对**：
+
+```bash
+Select-String -Path lib/state.dart -Pattern "ensureLoaded"
+# 期望 3 处：init() 的元组里、buildSetupParams()、buildPatchParams()
+```
+
 ### 7.6 Rust 组件编译失败时构建不报错
 
 `plugins/code_forge` 通过 cargokit 编译 Rust。失败时 **`flutter build apk`
@@ -555,4 +690,48 @@ jar tf <apk> | grep avatars/bmc
 ```
 
 应该看到 `assets/flutter_assets/assets/images/avatars/bmc/ovoCat.jpg`。
+
+### 7.8 `NoState` 不等于「登录失效」
+
+从控制中心 / 通知栏启动 VPN 后立刻打开 App，状态卡片偶尔会显示 `NoState`。
+这是 **tsnet 的初始状态，不是故障**：
+
+```
+NoState → Starting → NeedsLogin / Running
+ 刚拉起    握手control    netmap 同步完
+```
+
+core 侧 `Status()` 直接透传 `BackendState`，所以启动瞬间就是 `NoState`，
+通常 1–3 秒后自行变成 `Running`。
+
+**不要据此判定登录失效。** 真正失效（设备被服务端删除、node key 作废）时
+tsnet 会在 `health` 里带上原因，例如：
+
+```
+invalid key: ... not valid
+```
+
+**判据是 `health` 是否为空**，不是 `state` 本身：
+
+```dart
+// lib/views/config/tailscale.dart — _stateText()
+case 'NoState':
+  if (_status?.health.isEmpty ?? true) return t('stateStarting');  // 启动中
+  return t('stateNeedsLogin');                                      // 真失效
+```
+
+**注意别改错层次**：`authStatus()`（`lib/models/tailscale.dart`）里
+`NoState → expired/notLoggedIn` 的语义**保持原样**，那里处理的是真失效场景，
+且有单测钉着。只在展示层按 `health` 改写文案即可。
+
+改 `authStatus()` 会让 `test/models/tailscale_auth_status_test.dart` 的
+3 个用例失败 —— 那正是提醒「改错了地方」。
+
+**区分三种「看起来都不对」的状态**：
+
+| 状态 | 含义 | 处理 |
+|---|---|---|
+| `absent` | 注册表空，出站没注入 | ❌ 真 bug，查 2.9 |
+| `NoState` + health 空 | tsnet 刚启动 | ✅ 等几秒 |
+| `NoState` + health 有值 | 登录真失效 | 需要重新授权 |
 

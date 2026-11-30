@@ -24,6 +24,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel"
 
 	ts "github.com/metacubex/tailscale"
 	"github.com/metacubex/tailscale/envknob"
@@ -726,15 +727,29 @@ func registerTailscaleInstance(t *Tailscale) {
 	// 再也看不见它 —— 如果它之前被 warmup 启动过，就会变成谁也关不掉的
 	// 僵尸节点（持着 tsnet server 和 netmap 长连接）。
 	//
-	// 典型来源：validateConfig 的 prepareSetup 先建一套，超过 10 秒复用窗口
-	// 后 setupConfig 又建一套，前者被覆盖。正常情况前者还没 Start 过，关掉是
-	// 空操作；但配置连续变更时它可能已经被预热启动。
-	if existed && previous != t {
+	// 但**不能无条件关**：validateConfig 走 prepareSetup 会先建一套实例，
+	// 这套实例往往正是随后 setupConfig 要复用的那一套（10 秒窗口内），
+	// 它此时已经挂在 tunnel.Proxies() 里正常工作。无条件 Close 会把正在
+	// 用的节点打死 —— 那正是这次要修的 bug 本身，只不过换了个触发点。
+	//
+	// 判据和 pruneTailscaleOutbounds 保持一致：还在当前 tunnel 里的就是
+	// 在用的，不能动；只有既被顶掉、又不在 tunnel 里的才是真残留。
+	if existed && previous != t && !tailscaleInUse(previous) {
 		log.Infoln("[Tailscale](%s) replaced by a newer instance, closing the old one", t.Name())
 		if err := previous.Close(); err != nil {
 			log.Warnln("[Tailscale](%s) close replaced instance: %v", t.Name(), err)
 		}
 	}
+}
+
+// tailscaleInUse 判断实例是否仍挂在当前 tunnel 的 proxies 表里。
+//
+// 注意取数据库那一刻起 tunnel 可能已经换了一代配置，这里只是尽力而为的
+// 兜底判断：宁可漏关一个残留实例（有 pruneTailscaleOutbounds 兜底），
+// 也不能错关一个在用实例（会直接表现为「未配置」）。
+func tailscaleInUse(t *Tailscale) bool {
+	_, ok := tunnel.Proxies()[t.Name()]
+	return ok
 }
 
 func unregisterTailscaleInstance(t *Tailscale) {

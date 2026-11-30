@@ -228,12 +228,21 @@ class GlobalState {
   }
 
   Future<void> init({bool deferBackup = false}) async {
-    final (_, _, _, loadedConfig) = await (
+    final (_, _, _, _, loadedConfig) = await (
       PackageInfo.fromPlatform().then((value) => packageInfo = value),
       system.isAndroid
           ? app.isAndroidTV().then((value) => _isAndroidTV = value)
           : Future<void>.value(),
       ManagedScript.loadBundledVersion(),
+      // Tailscale 配置必须在这里就加载好，不能等用户打开 Mesh 页面。
+      //
+      // App 的启动路径不止「点图标」一种：从控制中心 / 通知栏拉起 VPN、
+      // 快捷开关、开机自启，这些情况下 UI 可能还没构建，而 buildPatchParams
+      // 马上就要下发出站参数了。此时 TailscaleConfigManager 单例是新建的，
+      // _loaded 还是 false、_profiles 是空列表，activeProfile 取到 null，
+      // 结果就是下发空数组、出站不注入 —— 表现为「VPN 在跑但 Tailscale
+      // 显示未配置」。
+      TailscaleConfigManager.instance.ensureLoaded(),
       preferences.getConfig(deferBackup: deferBackup),
     ).wait;
     config =
@@ -732,6 +741,9 @@ class GlobalState {
     required ClashConfig patchConfig,
     Profile? profile,
   }) async {
+    // 和 init() 里那道一起构成双保险：init() 覆盖正常启动，
+    // 这里覆盖「进程已被回收、core 在服务里重建配置」等不经 init 的路径。
+    await TailscaleConfigManager.instance.ensureLoaded();
     final targetProfile = profile ?? config.currentProfile;
     final params = SetupParams(
       selectedMap: targetProfile?.selectedMap ?? {},
@@ -1113,6 +1125,31 @@ class GlobalState {
     );
   }
 
+  /// 组装要下发给 core 的 Tailscale 出站参数；返回 null 表示不注入。
+  ///
+  /// 调用前必须已 `await TailscaleConfigManager.instance.ensureLoaded()`，否则
+  /// `_profiles` 还在内存里是空的，`activeProfile` 取到 null，这里就会误判成
+  /// 「没有可用凭证」而不注入。
+  ///
+  /// 这个坑的表现是「VPN 在跑但 Tailscale 显示未配置」：`buildPatchParams`
+  /// 不只服务于 UI 触发的启动，也服务于控制中心恢复、快捷开关、开机自启、
+  /// 网络切换后重建配置这些不经过 Mesh 页面的路径。它们的共同点是 App 可能
+  /// 刚被系统回收重启过，单例的 `_loaded` 还是 false。
+  ///
+  /// 两种情况不注入（跳过而不是注入一个无主节点）：
+  ///   * 开关没开；
+  ///   * 用着凭证列表里的某个凭证，但当前一个都没选中。
+  /// 有内联 auth-key 时始终注入：那是用户直接写死的凭证，不依赖列表。
+  Map<String, dynamic>? _resolveMeshTailscale() {
+    final manager = TailscaleConfigManager.instance;
+    final cfg = manager.config;
+    if (!cfg.enable) return null;
+    final hasCredential =
+        manager.activeProfile != null || cfg.hasAuthKey;
+    if (!hasCredential) return null;
+    return cfg.toPatchJson();
+  }
+
   Future<Map<String, dynamic>> buildPatchParams({
     required ClashConfig patchConfig,
     required Profile profile,
@@ -1120,6 +1157,9 @@ class GlobalState {
     if (!isService) {
       await uiManager.initializeUI();
     }
+    // Tailscale 配置必须先落盘到内存再取，原因见下面 mesh 字段的注释。
+    await TailscaleConfigManager.instance.ensureLoaded();
+    final meshTailscale = _resolveMeshTailscale();
     final tun = patchConfig.tun.getRealTun(
       config.networkProps.bypassPrivateRoute,
       bypassPrivateRouteAddress:
@@ -1244,15 +1284,10 @@ class GlobalState {
       'select-global': profile.selectedMap['GLOBAL'] == null,
       // Mesh：core 侧会把它展开成对应的 mesh 出站（Tailscale / ZeroTier 等）
       // + 路由规则 + DNS 策略，见 core/tailscale_patch.go。
-      // 未选择任何凭证且无 auth-key 时不启动孤立节点，避免弹出无法归属的登录链接。
       'mesh': {
-        'tailscale':
-            (TailscaleConfigManager.instance.loaded &&
-                    TailscaleConfigManager.instance.activeProfile == null &&
-                    !tailscaleConfig.hasAuthKey) ||
-                !tailscaleConfig.enable
+        'tailscale': meshTailscale == null
             ? const <Map<String, dynamic>>[]
-            : [tailscaleConfig.toPatchJson()],
+            : <Map<String, dynamic>>[meshTailscale],
       },
     };
   }

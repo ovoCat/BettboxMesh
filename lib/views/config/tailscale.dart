@@ -965,6 +965,16 @@ class _TailscaleListViewState extends ConsumerState<TailscaleListView>
         return t('stateIdle');
       case 'starting':
         return t('stateStarting');
+      // tsnet 刚被拉起、尚未完成 control 握手时 BackendState 就是 NoState，
+      // 几秒后自己会变成 Running。这段窗口期按「启动中」展示：直接把 NoState
+      // 抛给用户没人看得懂，而显示「登录过期」又会让人以为掉线了。
+      //
+      // 真失效（设备被服务端删除 / node key 作废）时 tsnet 会在 health 里
+      // 带上原因（如 `invalid key: ... not valid`），那种情况仍然走下面的
+      // 默认分支，由 authStatus() 判成「登录过期」并显示 health 明细。
+      case 'NoState':
+        if (_status?.health.isEmpty ?? true) return t('stateStarting');
+        return t('stateNeedsLogin');
       case 'NeedsLogin':
         return t('stateNeedsLogin');
       case 'NeedsMachineAuth':

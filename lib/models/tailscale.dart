@@ -616,6 +616,11 @@ class TailscaleNodeStatus {
       // 实测过：用一次性 key 登录后到后台把设备删掉，重启就落在这里，
       // health 里会带 `invalid key: ... not valid`。这种必然是「登录过期」，
       // 不能落到 default 显示「未知」——那对用户毫无指导意义。
+      //
+      // 注意：tsnet 刚拉起、还没跟 control 握手时 BackendState 也是 NoState。
+      // 这里保持「按登录过期处理」不变（有专门的用例钉着这个语义），
+      // 启动瞬间的短暂误报由 UI 侧按 health 是否为空改写成「启动中」，
+      // 见 _stateText()。
       case 'NoState':
         return hadProfileBefore
             ? TailscaleAuthStatus.expired

@@ -461,6 +461,92 @@ vendored mihomo 补丁（中等风险）
 
 ---
 
+### 1.20.4：`ensureLoaded()` 又被丢了，导致「未配置」
+
+**同一个 bug 第三次出现**，症状：从控制中心 / 通知栏启动 VPN 后 Tailscale
+显示「未配置」，但手动进 App 打开一次 Mesh 页就恢复正常。
+
+#### 根因
+
+`TailscaleConfigManager` 是懒加载单例，未 `load()` 时 `_profiles` 是空列表。
+而 `buildPatchParams()` 据此判断：
+
+```dart
+'tailscale': (loaded && activeProfile == null && !hasAuthKey) || !enable
+    ? [] : [toPatchJson()]
+```
+
+`activeProfile == null` → 下发空数组 → core 不注入 → UI 查状态得 `absent`。
+
+#### 为什么会丢
+
+1.20.2 升级时 `lib/state.dart` 是「以上游为基础重建 + 手工补回定制」，
+结果漏掉了三处 `ensureLoaded()`，其中一处还在 `init()` 的 Future 元组里：
+
+```dart
+final (_, _, _, _, loadedConfig) = await (
+  PackageInfo.fromPlatform().then(...),
+  ManagedScript.loadBundledVersion(),
+  TailscaleConfigManager.instance.ensureLoaded(),   // ← 漏掉的就是这行
+  preferences.getConfig(...),
+).wait;
+```
+
+**丢了不报错，只有「不走 UI 的启动路径」会坏** —— 而测试时通常都是从图标
+点进去的，所以一直发现不了。
+
+#### 现在的三道保险
+
+| 位置 | 覆盖 |
+| --- | --- |
+| `init()` | App 任何方式启动 |
+| `buildSetupParams()` | 进程回收后 core 在服务里重建配置 |
+| `buildPatchParams()` | 最后兜底 |
+
+升级后必须核对：
+
+```bash
+Select-String -Path lib/state.dart -Pattern "ensureLoaded"
+# 期望 3 处
+```
+
+---
+
+### `NoState` 不等于「登录失效」
+
+从控制中心启动 VPN 后立刻看状态，可能显示 `NoState`。**这是启动瞬间的
+正常值，不是故障**：
+
+```
+NoState → Starting → NeedsLogin / Running
+```
+
+core 的 `Status()` 直接透传 `BackendState`，通常 1-3 秒后自己变 `Running`。
+
+真正失效时 tsnet 会在 `health` 里写明原因（如 `invalid key: ... not valid`）。
+
+**判据是 health 是否为空**：
+
+```dart
+// _stateText() 展示层
+case 'NoState':
+  if (_status?.health.isEmpty ?? true) return t('stateStarting');
+  return t('stateNeedsLogin');
+```
+
+**别改错层次**：`authStatus()` 里 `NoState → expired` 保持原样，那处理的是
+真失效，有单测钉着。改了会让 3 个用例失败。
+
+三种状态区分：
+
+| 状态 | 含义 | 处理 |
+| --- | --- | --- |
+| `absent` | 出站没注入 | 真 bug |
+| `NoState` + health 空 | 刚启动 | 等几秒 |
+| `NoState` + health 有值 | 登录失效 | 重新授权 |
+
+---
+
 ### Tailscale 的接线点散在多个文件，升级时必须整链路检查
 
 **1.20.2 升级踩过**：只验证了 `PatchParams.Mesh → patchMesh → 规则注入`
