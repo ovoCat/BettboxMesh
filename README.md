@@ -63,17 +63,6 @@
 **[BettboxMesh Channel](https://t.me/btmesh_channel)**
 
 ---
-
-### ☕ 赞助支持
-
-**如果您觉得这个项目对您有所帮助，也可通过以下方式赞助开发，非常感谢**
-
-* Ethereum (ERC-20)： <code>0xc82f7a3a818590451ad68aaab12049924f5731d4</code>
-* TRON (TRC-20)： <code>TBaQK2pTtRz3VyQ4XAeBxknbQ1t3wtSRLV</code>
-* Bitcoin Cash (BCH)： <code>qpnrzamel8upj8e5fs5qg3dhd3ux5xtc5q2t07y222</code>
-* Bitcoin (BTC)： <code>bc1pj8qphpkdy4rs86zxr2wwrx7svnqsn7retplsr2mkxjuqjlxej68qzn3srj</code>
-
----
 ## 📖 文档
 
 | 文档 | 内容 |
