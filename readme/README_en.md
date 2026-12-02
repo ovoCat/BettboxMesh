@@ -1,3 +1,8 @@
+# Maintenance of this project has been suspended
+Full networking functionality has been implemented in Upstream version 1.20.3
+
+---
+
 <h4 align="right">
   <a href="../README.md">简体中文</a> | <strong>English</strong> 
 </h4>
