@@ -61,11 +61,6 @@ Logging: The `log-level: silent` setting in the subscription overrides the app s
 
 ---
 
-### ✈️ Telegram Channel
-**[BettboxMesh Channel](https://t.me/btmesh_channel)**
-
----
-
 ## ❤️ Acknowledgments
 
 * **[Bettbox](https://github.com/appshubcc/Bettbox)**
