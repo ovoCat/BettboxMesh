@@ -1,3 +1,8 @@
+# 该项目暂停维护
+上游1.20.3版本中已实现完整的组网功能
+
+
+
 <h4 align="right">
   <strong>简体中文</strong> |  <a href="readme/README_en.md">English</a>
 </h4>
